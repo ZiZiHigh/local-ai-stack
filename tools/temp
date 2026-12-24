@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""temp — přehled teplot a zátěže CPU/GPU.
+
+Použití:
+  temp                # jednorázový výpis
+  temp --json
+  temp --watch 2      # obnovovat každé 2 s (Ctrl+C ukončí)
+
+Teplota CPU se bere z čipu na základní desce (Nuvoton/ITE – label CPUTIN),
+což je reálná teplota u socketu. Hodnota z k10temp je u starších AMD FX
+nespolehlivá (ukazuje výrazně méně), proto se používá jen jako doplňková.
+GPU teplota z nvidia-smi je přesná.
+"""
+import sys
+import os
+import json
+import time
+import glob
+import subprocess
+
+
+def read_hwmon():
+    """Vrátí {chip: {label: hodnota}} z /sys/class/hwmon (teploty, ventilátory, výkon)."""
+    out = {}
+    for d in glob.glob('/sys/class/hwmon/hwmon*'):
+        try:
+            chip = open(os.path.join(d, 'name')).read().strip()
+        except OSError:
+            continue
+        vals = {}
+        for prefix, scale, suffix in (('temp', 1000.0, '_input'),
+                                      ('power', 1_000_000.0, '_input'),
+                                      ('fan', 1.0, '_input')):
+            for p in sorted(glob.glob(os.path.join(d, prefix + '*' + suffix))):
+                base = os.path.basename(p)[:-len(suffix)]
+                try:
+                    v = int(open(p).read().strip()) / scale
+                except (OSError, ValueError):
+                    continue
+                label = base
+                try:
+                    label = open(os.path.join(d, base + '_label')).read().strip()
+                except OSError:
+                    pass
+                vals[label] = v
+        if vals:
+            out[chip] = vals
+    return out
+
+
+def read_load():
+    try:
+        parts = open('/proc/loadavg').read().split()
+        return {'load1': float(parts[0]), 'load5': float(parts[1]),
+                'load15': float(parts[2]), 'cpus': os.cpu_count()}
+    except (OSError, ValueError, IndexError):
+        return {}
+
+
+def read_gpu():
+    if not any(os.access(os.path.join(p, 'nvidia-smi'), os.X_OK)
+               for p in os.environ.get('PATH', '').split(':') if p):
+        return None
+    q = 'temperature.gpu,utilization.gpu,memory.used,memory.total,fan.speed,power.draw'
+    try:
+        p = subprocess.run(['nvidia-smi', '--query-gpu=' + q,
+                            '--format=csv,noheader,nounits'],
+                           capture_output=True, text=True, timeout=10)
+        if p.returncode != 0 or not p.stdout.strip():
+            return None
+        parts = [x.strip() for x in p.stdout.strip().splitlines()[0].split(',')]
+        return {
+            'temp_c': float(parts[0]),
+            'util_pct': float(parts[1]),
+            'mem_used_mb': float(parts[2]),
+            'mem_total_mb': float(parts[3]),
+            'fan_pct': None if parts[4] in ('[N/A]', 'N/A', '') else float(parts[4]),
+            'power_w': None if len(parts) < 6 or parts[5] in ('[N/A]', 'N/A', '') else float(parts[5]),
+        }
+    except Exception:
+        return None
+
+
+SIO_PREFIXES = ('nct', 'it87', 'f718', 'w83', 'smsc', 'dme1737', 'via')
+
+
+def collect():
+    hw = read_hwmon()
+    load = read_load()
+    gpu = read_gpu()
+
+    cpu_temp = cpu_label = cpu_chip = None
+    board_temp = fan_rpm = fan_label = None
+    k10_temp = None
+
+    # 1) Super I/O čip na desce – primární a nejspolehlivější zdroj
+    for chip, vals in hw.items():
+        if not chip.startswith(SIO_PREFIXES):
+            continue
+        for label, v in vals.items():
+            lu = label.upper()
+            if lu in ('CPUTIN', 'CPU_TEMP', 'CPU TEMP', 'CPUTEMP') and cpu_temp is None:
+                cpu_temp, cpu_label, cpu_chip = v, label, chip
+            elif lu in ('SYSTIN', 'SYS_TEMP', 'SYSTEM') and board_temp is None:
+                board_temp = v
+            elif lu.startswith('FAN') and v > 0 and fan_rpm is None:
+                fan_rpm, fan_label = v, label
+
+    # 2) záložní CPU teplota z k10temp (u FX nespolehlivá)
+    for chip, vals in hw.items():
+        if chip.startswith(('k10temp', 'zenpower', 'coretemp')):
+            for label, v in vals.items():
+                if label.startswith('temp'):
+                    k10_temp = v
+                    if cpu_temp is None:
+                        cpu_temp, cpu_label, cpu_chip = v, label, chip
+                    break
+
+    cpu_power = None
+    for chip, vals in hw.items():
+        if chip.startswith('fam15h_power'):
+            for label, v in vals.items():
+                if label.startswith('power'):
+                    cpu_power = v
+
+    return {
+        'cpu': {'temp_c': cpu_temp, 'label': cpu_label, 'chip': cpu_chip},
+        'board_temp_c': board_temp,
+        'fan_rpm': fan_rpm, 'fan_label': fan_label,
+        'k10temp_c': k10_temp,
+        'cpu_power_w': cpu_power,
+        'gpu': gpu,
+        'load': load,
+        'sensors': hw,
+    }
+
+
+def render_text(d):
+    lines = []
+    cpu = d['cpu']
+    if cpu['temp_c'] is not None:
+        src = f"{cpu['label']}, {cpu['chip']}" if cpu['label'] else cpu['chip']
+        lines.append(f"CPU     {cpu['temp_c']:5.1f} °C   ({src})")
+    else:
+        lines.append("CPU     (senzor nenalezen)")
+
+    extra = []
+    if d['board_temp_c'] is not None:
+        extra.append(f"deska {d['board_temp_c']:.1f} °C")
+    if d['fan_rpm']:
+        extra.append(f"ventilátor {d['fan_rpm']:.0f} RPM")
+    if d['cpu_power_w'] is not None:
+        extra.append(f"spotřeba {d['cpu_power_w']:.0f} W")
+    if extra:
+        lines.append("        " + ", ".join(extra))
+
+    if d['k10temp_c'] is not None and d['cpu']['chip'] and not d['cpu']['chip'].startswith('k10temp'):
+        lines.append(f"k10temp {d['k10temp_c']:5.1f} °C   (u AMD FX nespolehlivé, ignoruj)")
+
+    if d['load']:
+        l = d['load']
+        lines.append(f"Load    {l['load1']:.2f} / {l['load5']:.2f} / {l['load15']:.2f}"
+                     f"   ({l['cpus']} jader)")
+
+    gpu = d['gpu']
+    if gpu:
+        fan = f", ventilátor {gpu['fan_pct']:.0f} %" if gpu['fan_pct'] is not None else ""
+        pw = f", {gpu['power_w']:.0f} W" if gpu['power_w'] is not None else ""
+        lines.append(f"GPU     {gpu['temp_c']:5.0f} °C   ({gpu['util_pct']:.0f} % zátěž, "
+                     f"VRAM {gpu['mem_used_mb']:.0f}/{gpu['mem_total_mb']:.0f} MiB{fan}{pw})")
+    else:
+        lines.append("GPU     (nvidia-smi nedostupné)")
+
+    return "\n".join(lines)
+
+
+def main(argv):
+    if any(a in ('-h', '--help') for a in argv):
+        print(__doc__.strip())
+        return 0
+
+    json_out = '--json' in argv
+    watch = None
+    for i, a in enumerate(argv):
+        if a in ('-w', '--watch'):
+            try:
+                watch = max(0.5, float(argv[i + 1]))
+            except (ValueError, IndexError):
+                watch = 2.0
+        elif a.startswith('--watch='):
+            try:
+                watch = max(0.5, float(a.split('=', 1)[1]))
+            except ValueError:
+                watch = 2.0
+
+    if json_out:
+        print(json.dumps(collect(), ensure_ascii=False))
+        return 0
+
+    if watch is None:
+        print(render_text(collect()))
+        return 0
+
+    try:
+        while True:
+            print('\033[H\033[2J', end='')
+            print(render_text(collect()))
+            print(f"\n(obnovování každé {watch:g} s – Ctrl+C ukončí)")
+            time.sleep(watch)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

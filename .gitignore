@@ -1,0 +1,20 @@
+# Model weights and partial downloads (multi-GB, fetched separately)
+models/
+*.aria2
+
+# Third-party sources and local build outputs
+llama.cpp/
+SPIRV-Headers/
+deps/
+build.log
+
+# Local backups (may contain provider configs or keys)
+backups/
+
+# SearXNG instance state and secret
+searxng/data/
+searxng/config/settings.yml
+
+# Python
+__pycache__/
+*.pyc

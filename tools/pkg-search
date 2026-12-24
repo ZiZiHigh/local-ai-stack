@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""pkg-search — hledá balíčky v Arch Linux repozitářích a AUR.
+
+Použití:
+  pkg-search <dotaz> [--json] [--aur-only] [--repo-only] [--limit N]
+
+  --json        výstup jako JSON pole
+  --aur-only    jen AUR (paru)
+  --repo-only   jen oficiální repozitáře (pacman)
+  --limit N     max výsledků na zdroj (výchozí 15)
+
+Příklady:
+  pkg-search neovim
+  pkg-search --json "video editor" --limit 5
+  pkg-search --aur-only spotify
+"""
+import sys
+import subprocess
+import json
+import re
+import shutil
+
+USAGE = "Použití: pkg-search <dotaz> [--json] [--aur-only] [--repo-only] [--limit N]"
+
+
+def parse_ss_output(text, source):
+    """Parsuje výstup `pacman -Ss` / `paru -Ss`.
+
+    Formát:
+        repo/pkg verze [metadata]
+            popis (může být víc řádků, odsazeno)
+    """
+    entries = []
+    lines = text.splitlines()
+    i, n = 0, len(lines)
+    while i < n:
+        line = lines[i]
+        if not line.strip():
+            i += 1
+            continue
+        m = re.match(r'^([^/\s]+)/(\S+)\s+(\S+)(.*)$', line)
+        if not m:
+            i += 1
+            continue
+        repo, pkg, version, tail = m.groups()
+        i += 1
+
+        # popis = následující odsazené řádky
+        desc_parts = []
+        while i < n and lines[i].strip() and (lines[i][:1] in (' ', '\t')):
+            desc_parts.append(lines[i].strip())
+            i += 1
+        desc = ' '.join(desc_parts).strip()
+
+        installed = None
+        votes = None
+        popularity = None
+        flags = []
+        for tag in re.findall(r'\[([^\]]*)\]', tail):
+            t = tag.strip()
+            low = t.lower()
+            if low.startswith('installed') or low.startswith('nainstalován'):
+                installed = t.split(':', 1)[1].strip() if ':' in t else t
+            elif t.startswith('+') and '~' in t:
+                parts = t.split()
+                try:
+                    votes = int(parts[0][1:])
+                except (ValueError, IndexError):
+                    pass
+                try:
+                    popularity = float(parts[1][1:])
+                except (ValueError, IndexError):
+                    pass
+            else:
+                flags.append(t)
+
+        entries.append({
+            'source': source,
+            'repo': repo,
+            'package': pkg,
+            'version': version,
+            'description': desc,
+            'installed': installed,
+            'votes': votes,
+            'popularity': popularity,
+            'flags': flags,
+        })
+    return entries
+
+
+def run(cmd, timeout):
+    """Spustí příkaz, vrátí (stdout, rc). rc=-1 chybí binárka, -2 timeout."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.stdout, p.returncode
+    except FileNotFoundError:
+        return None, -1
+    except subprocess.TimeoutExpired:
+        return None, -2
+
+
+def main(argv):
+    query = None
+    json_out = False
+    aur_only = False
+    repo_only = False
+    limit = 15
+
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ('-h', '--help'):
+            print(USAGE)
+            return 0
+        elif a == '--json':
+            json_out = True
+        elif a in ('--aur-only', '-a'):
+            aur_only = True
+        elif a in ('--repo-only', '-r'):
+            repo_only = True
+        elif a in ('--limit', '-n'):
+            i += 1
+            try:
+                limit = max(1, int(argv[i]))
+            except (ValueError, IndexError):
+                print("--limit očekává kladné číslo", file=sys.stderr)
+                return 1
+        elif a.startswith('--limit='):
+            try:
+                limit = max(1, int(a.split('=', 1)[1]))
+            except ValueError:
+                print("--limit očekává kladné číslo", file=sys.stderr)
+                return 1
+        elif a.startswith('-') and query is None:
+            print(f"Neznámý přepínač: {a}\n{USAGE}", file=sys.stderr)
+            return 1
+        else:
+            query = a if query is None else query + ' ' + a
+        i += 1
+
+    if not query:
+        print(USAGE, file=sys.stderr)
+        return 1
+
+    if aur_only and repo_only:
+        print("Nelze zvolit zároveň --aur-only i --repo-only.", file=sys.stderr)
+        return 1
+
+    results = []
+
+    # Oficiální repozitáře
+    if not aur_only:
+        out, rc = run(['pacman', '-Ss', query], 20)
+        if out is None:
+            print("Chyba: pacman není dostupný nebo vypršel čas.", file=sys.stderr)
+        else:
+            results.extend(parse_ss_output(out, 'repo')[:limit])
+
+    # AUR (jen pokud není --repo-only)
+    if not repo_only:
+        if shutil.which('paru') is None:
+            if aur_only:
+                print("Chyba: paru není nainstalován (potřeba pro AUR).", file=sys.stderr)
+        else:
+            out, rc = run(['paru', '-Ss', '--aur', query], 30)
+            if out is None:
+                print("Chyba: paru vypršel čas.", file=sys.stderr)
+            else:
+                results.extend(parse_ss_output(out, 'aur')[:limit])
+
+    if not results:
+        msg = f"Nic nenalezeno pro '{query}'."
+        if json_out:
+            print(json.dumps({'results': [], 'message': msg}, ensure_ascii=False))
+        else:
+            print(msg)
+        return 0
+
+    if json_out:
+        print(json.dumps(results, ensure_ascii=False))
+    else:
+        for e in results:
+            extra = ''
+            if e['votes'] is not None:
+                extra += f" (+{e['votes']}, ~{e['popularity']})"
+            if e['installed']:
+                extra += f" [nainstalováno]"
+            if e['flags']:
+                extra += ' [' + ', '.join(e['flags']) + ']'
+            print(f"{e['source']:4} {e['repo']}/{e['package']} {e['version']}{extra}")
+            if e['description']:
+                print(f"     {e['description']}")
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
